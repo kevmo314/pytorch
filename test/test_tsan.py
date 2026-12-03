@@ -1,5 +1,9 @@
 # Owner(s): ["module: multithreading"]
 
+import subprocess
+import sys
+import textwrap
+import unittest
 import weakref
 from functools import partial
 
@@ -8,6 +12,70 @@ from torch.testing._internal.common_utils import run_concurrently, run_tests, Te
 
 
 class TestTSan(TestCase):
+    @unittest.skipIf(
+        getattr(sys, "_is_gil_enabled", lambda: True)(),
+        "needs a free-threaded build with the GIL disabled",
+    )
+    def test_concurrent_first_calls_with_stop_the_world(self):
+        """First calls of bindings from several threads during stop-the-world pauses.
+
+        A binding builds its PythonArgParser, a function-local static, on its
+        first call. Interning the parameter names in that constructor could
+        block on the interpreter's intern lock and detach while holding the
+        C++ static initialization guard; the threads waiting on the guard stay
+        attached, so a stop-the-world pause requested then never completed.
+        A first call happens once per process, hence the subprocesses. This is
+        a stress test: before the fix most runs hung on CPython 3.14.0-3.14.3
+        (later versions rarely or never block in the intern lock).
+        """
+        script = textwrap.dedent(
+            """
+            import gc
+            import sys
+            import threading
+
+            import torch
+
+            assert not sys._is_gil_enabled()
+            num_threads = 8
+            names = [n for n in dir(torch._C._VariableFunctions) if not n.startswith("__")]
+            barrier = threading.Barrier(num_threads)
+            done = threading.Event()
+
+            def first_calls():
+                # The parser is built before the arguments are looked at, so
+                # a TypeError is enough.
+                barrier.wait()
+                for name in names:
+                    try:
+                        getattr(torch._C._VariableFunctions, name)()
+                    except Exception:
+                        pass
+
+            def intern_strings(k):
+                i = 0
+                while not done.is_set():
+                    sys.intern(f"s-{k}-{i}")
+                    i += 1
+
+            interners = [
+                threading.Thread(target=intern_strings, args=(k,)) for k in range(2)
+            ]
+            workers = [threading.Thread(target=first_calls) for _ in range(num_threads)]
+            for t in interners + workers:
+                t.start()
+            while any(t.is_alive() for t in workers):
+                gc.collect()  # stop-the-world
+            done.set()
+            for t in interners + workers:
+                t.join()
+            """
+        )
+        for _ in range(3):
+            subprocess.run(
+                [sys.executable, "-X", "gil=0", "-c", script], check=True, timeout=300
+            )
+
     def test_storage_thread_safety(self):
         # Concurrent calls to tensor.untyped_storage()
         def access_untyped_storage(tensor):

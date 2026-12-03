@@ -16,6 +16,7 @@
 #include <ATen/core/dispatch/Dispatcher.h>
 #include <c10/util/irange.h>
 
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -120,6 +121,9 @@ FunctionParameter::FunctionParameter(const std::string& fmt, bool keyword_only)
   } else {
     name = name_str;
   }
+}
+
+void FunctionParameter::intern_names() {
   python_name = THPUtils_internString(name);
   auto np_compat_it = numpy_compatibility_arg_names.find(name);
   if (np_compat_it != numpy_compatibility_arg_names.end()) {
@@ -1773,6 +1777,35 @@ PythonArgParser::PythonArgParser(
       });
 }
 
+// Parsers are function-local statics, so the constructor runs under the C++
+// static initialization guard, and a thread that waits on that guard stays
+// attached to the interpreter. If the constructor interned the names, then on a
+// free-threaded build it could block on the interpreter's intern lock and
+// detach while it holds the guard. A stop-the-world pause requested at that
+// point never completes: it waits for the attached threads that wait on the
+// guard, and the guard's holder cannot attach again until the pause is over. So
+// the constructor makes no calls into the interpreter, and the names are
+// interned on the first parse, by one thread while the others wait detached.
+void PythonArgParser::intern_names() {
+#ifdef Py_GIL_DISABLED
+  static std::mutex mutex;
+  std::unique_lock<std::mutex> lock(mutex, std::defer_lock);
+  {
+    pybind11::gil_scoped_release no_gil;
+    lock.lock();
+  }
+#endif
+  // With the GIL, interning does not release it, so no lock is needed.
+  if (!names_interned_.load(std::memory_order_relaxed)) {
+    for (auto& signature : signatures_) {
+      for (auto& param : signature.params) {
+        param.intern_names();
+      }
+    }
+    names_interned_.store(true, std::memory_order_release);
+  }
+}
+
 void PythonArgParser::check_deprecated(const FunctionSignature& signature) {
   if (signature.deprecated) {
     auto msg = c10::str(
@@ -1799,6 +1832,9 @@ PythonArgs PythonArgParser::raw_parse(
     PyObject* args,
     PyObject* kwargs,
     PyObject* parsed_args[]) { // NOLINT
+  if (C10_UNLIKELY(!names_interned_.load(std::memory_order_acquire))) {
+    intern_names();
+  }
   const bool skip_torch_function = torch::consume_should_skip_torch_function();
   if (signatures_.size() == 1) {
     auto& signature = signatures_[0];

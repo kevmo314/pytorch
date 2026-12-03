@@ -61,7 +61,7 @@ using namespace torch::autograd;
 namespace torch::utils {
 
 bool is_numpy_available() {
-  static bool available = []() {
+  const auto import_numpy = []() {
     if (_import_array() >= 0) {
       return true;
     }
@@ -81,8 +81,17 @@ bool is_numpy_available() {
     PyErr_Clear();
     TORCH_WARN(message);
     return false;
-  }();
+  };
+#if IS_PYBIND_2_13_PLUS
+  // Not a plain function-local static: the import calls into the interpreter,
+  // and a thread that waits on a C++ static initialization guard stays
+  // attached to it. See PythonArgParser::intern_names.
+  PYBIND11_CONSTINIT static py::gil_safe_call_once_and_store<bool> storage;
+  return storage.call_once_and_store_result(import_numpy).get_stored();
+#else
+  static bool available = import_numpy();
   return available;
+#endif
 }
 static std::vector<npy_intp> to_numpy_shape(IntArrayRef x) {
   // shape and stride conversion from int64_t to npy_intp

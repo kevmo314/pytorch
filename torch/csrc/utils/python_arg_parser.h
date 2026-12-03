@@ -77,6 +77,7 @@
 
 #include <c10/core/DispatchKeySet.h>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <string>
 #include <vector>
@@ -150,6 +151,9 @@ struct FunctionParameter {
       py::object* failed_item = nullptr);
 
   void set_default_str(const std::string& str);
+  // Interns `name` and its NumPy aliases. Kept out of the constructor: see
+  // PythonArgParser::intern_names.
+  void intern_names();
   TORCH_PYTHON_API std::string type_name() const;
 
   ParameterType type_;
@@ -162,7 +166,7 @@ struct FunctionParameter {
   // having this as a raw PyObject * will presumably leak it, but these are only
   // held by static objects anyway, and Py_Finalize can already be called when
   // this is destructed.
-  PyObject* python_name;
+  PyObject* python_name{nullptr};
   // NOLINTNEXTLINE(cppcoreguidelines-avoid-magic-numbers)
   at::SmallVector<PyObject*, 5> numpy_python_names;
   at::Scalar default_scalar;
@@ -238,6 +242,7 @@ struct PYBIND11_EXPORT PythonArgParser {
       // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
       PyObject* parsed_args[]);
   void check_deprecated(const FunctionSignature& signature);
+  void intern_names();
   PythonArgs raw_parse(
       PyObject* self,
       PyObject* args,
@@ -249,6 +254,7 @@ struct PYBIND11_EXPORT PythonArgParser {
   std::string function_name;
   size_t max_args{0};
   bool traceable;
+  std::atomic<bool> names_interned_{false};
 };
 
 // PythonArgs contains bound Python arguments for an actual invocation
